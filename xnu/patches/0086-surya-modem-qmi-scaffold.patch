@@ -1,0 +1,200 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@
+ bsd/dev/surya_touch.c			standard
+ bsd/dev/surya_adreno.c			standard
+ bsd/dev/surya_wcn3990.c			standard
++bsd/dev/surya_modem.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- /dev/null
++++ b/bsd/dev/surya_modem.c
+@@ -0,0 +1,187 @@
++/*
++ * POCO X3 NFC (surya / SM7150-AC) MPSS Modem / IPA / SIM / Cellular scaffold.
++ *
++ * Live-DT / firmware verified values from handset:
++ *   - /soc/qcom,mss@4080000: reg=0x04080000 (0x100), pas-id=4, smem-id=0x1a5,
++ *     wdog IRQ=SPI 0x10a, modem_region=0x8b000000 (0x08400000)
++ *   - /reserved-memory/smem@86000000: 0x86000000 (0x200000)
++ *   - /soc/qcom,ipa@1e00000: ipa-base=0x01e00000 (0x34000),
++ *     gsi-base=0x01e04000 (0x2c000), ipa-hw-ver=0x10,
++ *     IRQs: ipa=SPI 0x137, gsi=SPI 0x1b0, fw=ipa_fws.mdt (.b00-.b04/.elf)
++ *   - Partitions: modem=sde4, modemst1=sdf2, modemst2=sdf3, fsg=sdf4, fsc=sdf5
++ *
++ * Safety: does NOT touch TZ, modemst1/modemst2/fsg, or persist partitions.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++struct qrtr_hdr_v1;
++struct rmnet_map_header;
++int surya_qrtr_pack_hdr(struct qrtr_hdr_v1 *hdr, uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, uint32_t payload_len);
++int surya_rmnet_pack_hdr(struct rmnet_map_header *hdr, uint8_t mux_id, uint16_t pkt_len, bool is_cmd, uint8_t pad_len);
++int surya_modem_service_mask(void);
++void surya_modem_init(void);
++
++#define QMI_SVC_CTL     0x00u
++#define QMI_SVC_WDS     0x01u
++#define QMI_SVC_DMS     0x02u
++#define QMI_SVC_NAS     0x03u
++#define QMI_SVC_VOICE   0x09u
++#define QMI_SVC_UIM     0x0bu
++
++#define MPSS_PAS_PA_DEFAULT     0x04080000ULL
++#define MPSS_PAS_SIZE_DEFAULT   0x100ULL
++#define MPSS_PAS_ID_DEFAULT     4u
++#define MPSS_SMEM_ID_DEFAULT    0x1a5u
++#define MPSS_REGION_PA_DEFAULT  0x8b000000ULL
++#define MPSS_REGION_SZ_DEFAULT  0x08400000ULL
++#define SMEM_BASE_DEFAULT       0x86000000ULL
++#define IPA_BASE_DEFAULT        0x01e00000ULL
++#define GSI_BASE_DEFAULT        0x01e04000ULL
++#define IPA_HW_VER_DEFAULT      0x10u
++
++struct qrtr_hdr_v1 {
++	uint32_t version;
++	uint32_t type;
++	uint32_t src_node_id;
++	uint32_t src_port_id;
++	uint32_t confirm_rx;
++	uint32_t size;
++	uint32_t dst_node_id;
++	uint32_t dst_port_id;
++} __attribute__((packed));
++
++struct rmnet_map_header {
++	uint8_t pad_len:6;
++	uint8_t reserved_bit:1;
++	uint8_t cd_bit:1;
++	uint8_t mux_id;
++	uint16_t pkt_len;
++} __attribute__((packed));
++
++enum surya_modem_state {
++	MODEM_STATE_UNINITIALIZED = 0,
++	MODEM_STATE_AWAITING_DT,
++	MODEM_STATE_PAS_READY,
++	MODEM_STATE_GLINK_UP,
++	MODEM_STATE_QMI_READY,
++};
++
++static struct {
++	bool started;
++	enum surya_modem_state state;
++	uint64_t pas_pa, pas_size;
++	uint64_t modem_region_pa, modem_region_sz;
++	uint64_t smem_pa, ipa_pa, gsi_pa;
++	uint32_t pas_id, smem_id, ipa_hw_ver;
++	bool sim_present;
++	bool registered;
++	uint32_t active_qmi_services;
++} mpss;
++
++int
++surya_qrtr_pack_hdr(struct qrtr_hdr_v1 *hdr, uint32_t type,
++    uint32_t src_node, uint32_t src_port,
++    uint32_t dst_node, uint32_t dst_port, uint32_t payload_len)
++{
++	if (!hdr) {
++		return EINVAL;
++	}
++	hdr->version = 1u;
++	hdr->type = type;
++	hdr->src_node_id = src_node;
++	hdr->src_port_id = src_port;
++	hdr->confirm_rx = 0u;
++	hdr->size = payload_len;
++	hdr->dst_node_id = dst_node;
++	hdr->dst_port_id = dst_port;
++	return 0;
++}
++
++int
++surya_rmnet_pack_hdr(struct rmnet_map_header *hdr, uint8_t mux_id,
++    uint16_t pkt_len, bool is_cmd, uint8_t pad_len)
++{
++	if (!hdr || pad_len > 63u) {
++		return EINVAL;
++	}
++	hdr->pad_len = pad_len & 0x3fu;
++	hdr->reserved_bit = 0u;
++	hdr->cd_bit = is_cmd ? 1u : 0u;
++	hdr->mux_id = mux_id;
++	hdr->pkt_len = (uint16_t)((pkt_len >> 8) | (pkt_len << 8)); /* big-endian on wire */
++	return 0;
++}
++
++int
++surya_modem_service_mask(void)
++{
++	return (int)mpss.active_qmi_services;
++}
++
++static void
++surya_modem_load_dt(void)
++{
++	DTEntry node = NULL;
++	void const *prop = NULL;
++	unsigned int plen = 0;
++
++	mpss.pas_pa = MPSS_PAS_PA_DEFAULT;
++	mpss.pas_size = MPSS_PAS_SIZE_DEFAULT;
++	mpss.pas_id = MPSS_PAS_ID_DEFAULT;
++	mpss.smem_id = MPSS_SMEM_ID_DEFAULT;
++	mpss.modem_region_pa = MPSS_REGION_PA_DEFAULT;
++	mpss.modem_region_sz = MPSS_REGION_SZ_DEFAULT;
++	mpss.smem_pa = SMEM_BASE_DEFAULT;
++	mpss.ipa_pa = IPA_BASE_DEFAULT;
++	mpss.gsi_pa = GSI_BASE_DEFAULT;
++	mpss.ipa_hw_ver = IPA_HW_VER_DEFAULT;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/modem", &node) != kSuccess || !node) {
++		mpss.state = MODEM_STATE_AWAITING_DT;
++		return;
++	}
++	if (SecureDTGetProperty(node, "pas-id", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&mpss.pas_id, prop, sizeof(mpss.pas_id));
++	}
++	if (SecureDTGetProperty(node, "modem-region-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&mpss.modem_region_pa, prop, sizeof(mpss.modem_region_pa));
++	}
++	if (SecureDTGetProperty(node, "ipa-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&mpss.ipa_pa, prop, sizeof(mpss.ipa_pa));
++	}
++	if (SecureDTGetProperty(node, "gsi-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&mpss.gsi_pa, prop, sizeof(mpss.gsi_pa));
++	}
++	if (SecureDTGetProperty(node, "reg", &prop, &plen) == kSuccess && prop && plen >= 16) {
++		const uint64_t *r = (const uint64_t *)prop;
++		if (r[1] >= 0x100) {
++			mpss.pas_pa = r[0] + 0x01000000ULL;
++			mpss.pas_size = r[1];
++		}
++	}
++	mpss.state = MODEM_STATE_AWAITING_DT;
++}
++
++void
++surya_modem_init(void)
++{
++	if (mpss.started) {
++		return;
++	}
++	mpss.started = true;
++	surya_modem_load_dt();
++
++	printf("SURYA MODEM: MPSS pas=%#llx(id=%u) region=%#llx+%#llx smem=%#llx ipa=%#llx gsi=%#llx(ver=%#x)\n",
++	    (unsigned long long)mpss.pas_pa, mpss.pas_id,
++	    (unsigned long long)mpss.modem_region_pa, (unsigned long long)mpss.modem_region_sz,
++	    (unsigned long long)mpss.smem_pa, (unsigned long long)mpss.ipa_pa,
++	    (unsigned long long)mpss.gsi_pa, mpss.ipa_hw_ver);
++	printf("SURYA MODEM: awaiting TZ PAS boot, rmtfs (ro until verified), GLINK/QRTR/QMI, DSP voice routing & CommCenter shim\n");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

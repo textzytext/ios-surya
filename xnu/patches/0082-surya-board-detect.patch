@@ -1,0 +1,158 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/surya_board.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void surya_board_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -660,6 +661,7 @@
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	surya_board_init();
+ 	return 0;
+ }
+ 
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -38,7 +38,7 @@
+     "   {"
+     "     'IOClass'         = SweetPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IONameMatch'     = 'xiaomi,sweet';"
++    "     'IONameMatch'     = ('xiaomi,sweet', 'xiaomi,surya');"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+ #endif
+--- /dev/null
++++ b/bsd/dev/surya_board.c
+@@ -0,0 +1,116 @@
++/*
++ * POCO X3 NFC (xiaomi,surya / qcom,sm7150-ac) board detection and bring-up hub.
++ * Reads the Apple Device Tree root compatible strings so sweet and surya
++ * coexist in one XNU build without reusing sweet-only board drivers.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++bool surya_is_board(void);
++void surya_board_init(void);
++
++extern void surya_touch_init(void);
++extern void surya_adreno_init(void);
++extern void surya_wcn3990_wifi_init(void);
++extern void surya_wcn3990_bt_init(void);
++extern void surya_modem_init(void);
++
++static bool surya_detected;
++static bool surya_inited;
++
++static bool
++surya_prop_has(const void *prop, unsigned int len, const char *needle)
++{
++	if (!prop || len == 0 || !needle) {
++		return false;
++	}
++	const char *p = (const char *)prop;
++	const char *end = p + len;
++	size_t nlen = strlen(needle);
++	while (p < end) {
++		size_t slen = strnlen(p, (size_t)(end - p));
++		if (slen == nlen && memcmp(p, needle, nlen) == 0) {
++			return true;
++		}
++		if (slen == (size_t)(end - p)) {
++			break;
++		}
++		p += slen + 1;
++	}
++	return false;
++}
++
++bool
++surya_is_board(void)
++{
++	DTEntry root = NULL;
++	void const *compat = NULL;
++	unsigned int compat_len = 0;
++
++	if (surya_detected) {
++		return true;
++	}
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess || !root) {
++		return false;
++	}
++	if (SecureDTGetProperty(root, "compatible", &compat, &compat_len) != kSuccess) {
++		return false;
++	}
++	if (surya_prop_has(compat, compat_len, "xiaomi,surya")) {
++		surya_detected = true;
++		return true;
++	}
++	return false;
++}
++
++void
++surya_board_init(void)
++{
++	int enable_all = 1;
++	int enable_gpu = 1;
++	int enable_wifi = 1;
++	int enable_bt = 1;
++	int enable_modem = 1;
++	int enable_touch = 1;
++
++	if (surya_inited) {
++		return;
++	}
++	if (!surya_is_board()) {
++		return;
++	}
++	surya_inited = true;
++
++	(void)PE_parse_boot_argn("suryadrv", &enable_all, sizeof(enable_all));
++	(void)PE_parse_boot_argn("suryatouch", &enable_touch, sizeof(enable_touch));
++	(void)PE_parse_boot_argn("suryagpu", &enable_gpu, sizeof(enable_gpu));
++	(void)PE_parse_boot_argn("suryawifi", &enable_wifi, sizeof(enable_wifi));
++	(void)PE_parse_boot_argn("suryabt", &enable_bt, sizeof(enable_bt));
++	(void)PE_parse_boot_argn("suryamodem", &enable_modem, sizeof(enable_modem));
++
++	printf("SURYA BOARD: detected xiaomi,surya (SM7150-AC / Snapdragon 732G)\n");
++	if (!enable_all) {
++		printf("SURYA BOARD: all optional surya drivers disabled (suryadrv=0)\n");
++		return;
++	}
++	if (enable_touch) {
++		surya_touch_init();
++	}
++	if (enable_gpu) {
++		surya_adreno_init();
++	}
++	if (enable_wifi) {
++		surya_wcn3990_wifi_init();
++	}
++	if (enable_bt) {
++		surya_wcn3990_bt_init();
++	}
++	if (enable_modem) {
++		surya_modem_init();
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

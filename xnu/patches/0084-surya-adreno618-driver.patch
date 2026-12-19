@@ -1,0 +1,278 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/surya_board.c			standard
+ bsd/dev/surya_touch.c			standard
++bsd/dev/surya_adreno.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- /dev/null
++++ b/bsd/dev/surya_adreno.c
+@@ -0,0 +1,265 @@
++/*
++ * POCO X3 NFC (surya / SM7150-AC) Adreno 618 (A6xx Gen1) XNU bring-up driver.
++ *
++ * Live-DT / dmesg / vendor-firmware verified values from handset:
++ *   - kgsl-3d0@5000000 (size 0x40000), cx_dbgc=0x05061000, cx_misc=0x0509e000
++ *   - qfprom=0x00780000 (size 0x6300)
++ *   - smmu-kgsl@5040000 (size 0x10000, qcom,smmu-v2, non-coherent table walk)
++ *   - gmu@506a000 (size 0x31000), pdc_cfg=0x0b290000, pdc_seq=0x0b490000
++ *   - gpucc@5090000 (size 0x9000), gpu_cx_gdsc=0x0509106c, gpu_gx_gdsc=0x0509100c
++ *   - gpu_region@97715000 (size 0x2000)
++ *   - OPPs (live dmesg): gfx3d=180/700/825 MHz, gmu=19.2/200 MHz
++ *   - Chip ID:          0x06010800 (Adreno 618)
++ *   - Highest bank bit: 14, UBWC mode: 2, GMEM: 512 KiB
++ *   - Quirks:           hfi-use-reg, secvid-set-once
++ *   - IRQs (GIC SPI):   3d0=0x12c, hfi=0x130, gmu=0x131
++ *   - Live /vendor/firmware/: a630_sqe.fw, a618_gmu.bin, a615_zap.mdt (.b00-.b02/.elf)
++ *
++ * Hardware safety: read-only identity probe gated by suryagpu_probe=1;
++ * active submit path gated by suryagpu_active=1.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++struct surya_gpu_submit_req;
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int surya_gpu_bo_alloc(uint64_t size, uint32_t flags, uint32_t *out_handle);
++int surya_gpu_bo_free(uint32_t handle);
++int surya_gpu_submit(struct surya_gpu_submit_req *req);
++void surya_adreno_init(void);
++
++#define A618_GPU_PA_DEFAULT      0x05000000ULL
++#define A618_GPU_SIZE_DEFAULT    0x40000ULL
++#define A618_GMU_PA_DEFAULT      0x0506a000ULL
++#define A618_GMU_SIZE_DEFAULT    0x31000ULL
++#define A618_SMMU_PA_DEFAULT     0x05040000ULL
++#define A618_SMMU_SIZE_DEFAULT   0x10000ULL
++#define A618_GPUCC_PA_DEFAULT    0x05090000ULL
++#define A618_CX_GDSC_PA_DEFAULT  0x0509106cULL
++#define A618_GX_GDSC_PA_DEFAULT  0x0509100cULL
++#define A618_PDC_CFG_PA_DEFAULT  0x0b290000ULL
++#define A618_PDC_SEQ_PA_DEFAULT  0x0b490000ULL
++#define A618_CHIP_ID_EXPECTED    0x06010800u
++#define A618_GMEM_SIZE           0x80000u   /* 512 KiB */
++#define A618_HIGHEST_BANK_BIT    14u
++#define A618_UBWC_MODE           2u
++#define A618_MAX_CLK_HZ          825000000u /* live dmesg: 180/700/825 MHz */
++#define A618_GMU_CLK_HZ          200000000u /* live dmesg: 19.2/200 MHz */
++
++/* A6xx core register offsets (byte offsets from GPU MMIO base) */
++#define REG_A6XX_RBBM_HW_VERSION         (0x0000u * 4u)
++#define REG_A6XX_RBBM_STATUS             (0x0210u * 4u)
++#define REG_A6XX_RBBM_INT_0_STATUS       (0x0201u * 4u)
++#define REG_A6XX_RBBM_INT_0_MASK         (0x0018u * 4u)
++#define REG_A6XX_CP_RB_BASE              (0x0800u * 4u)
++#define REG_A6XX_CP_RB_BASE_HI           (0x0801u * 4u)
++#define REG_A6XX_CP_RB_CNTL              (0x0802u * 4u)
++#define REG_A6XX_CP_RB_RPTR              (0x0804u * 4u)
++#define REG_A6XX_CP_RB_WPTR              (0x0805u * 4u)
++#define REG_A6XX_CP_SQE_CNTL             (0x0808u * 4u)
++
++/* A6xx GMU register offsets (byte offsets from GMU MMIO base) */
++#define REG_A6XX_GMU_CM3_FW_INIT_RESULT  (0x001cu * 4u)
++#define REG_A6XX_GMU_HFI_CTRL_INIT       (0x0000u * 4u)
++
++/* GDSC status bit (PWR_ON = bit 31) */
++#define GDSC_PWR_ON                      (1u << 31)
++
++#define SURYA_GPU_MAX_BOS        64u
++#define SURYA_GPU_RING_DWORDS    4096u
++
++struct surya_gpu_bo {
++	uint32_t handle;
++	uint64_t size;
++	uint64_t gpu_iova;
++	uint32_t flags;
++	bool     in_use;
++};
++
++struct surya_gpu_submit_req {
++	uint64_t cmd_iova;
++	uint32_t cmd_dwords;
++	uint32_t out_fence;
++};
++
++static struct {
++	bool started;
++	bool active_mode;
++	bool chip_verified;
++	uint64_t gpu_pa, gpu_size;
++	uint64_t gmu_pa, gmu_size;
++	uint64_t smmu_pa, gpucc_pa;
++	vm_offset_t gpu_va, gmu_va;
++	uint32_t chip_id;
++	uint32_t hw_version;
++	uint32_t highest_bank_bit;
++	uint32_t ubwc_mode;
++	uint32_t next_bo_handle;
++	uint32_t last_fence;
++	struct surya_gpu_bo bos[SURYA_GPU_MAX_BOS];
++} gpu;
++
++static uint32_t
++gpu_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gpu_load_dt(void)
++{
++	DTEntry node = NULL;
++	void const *prop = NULL;
++	unsigned int plen = 0;
++
++	gpu.gpu_pa = A618_GPU_PA_DEFAULT;
++	gpu.gpu_size = A618_GPU_SIZE_DEFAULT;
++	gpu.gmu_pa = A618_GMU_PA_DEFAULT;
++	gpu.gmu_size = A618_GMU_SIZE_DEFAULT;
++	gpu.smmu_pa = A618_SMMU_PA_DEFAULT;
++	gpu.gpucc_pa = A618_GPUCC_PA_DEFAULT;
++	gpu.chip_id = A618_CHIP_ID_EXPECTED;
++	gpu.highest_bank_bit = A618_HIGHEST_BANK_BIT;
++	gpu.ubwc_mode = A618_UBWC_MODE;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/gpu", &node) != kSuccess || !node) {
++		return;
++	}
++	if (SecureDTGetProperty(node, "chip-id", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&gpu.chip_id, prop, sizeof(gpu.chip_id));
++	}
++	if (SecureDTGetProperty(node, "highest-bank-bit", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&gpu.highest_bank_bit, prop, sizeof(gpu.highest_bank_bit));
++	}
++	if (SecureDTGetProperty(node, "ubwc-mode", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&gpu.ubwc_mode, prop, sizeof(gpu.ubwc_mode));
++	}
++	if (SecureDTGetProperty(node, "smmu-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&gpu.smmu_pa, prop, sizeof(gpu.smmu_pa));
++	}
++	if (SecureDTGetProperty(node, "gpucc-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&gpu.gpucc_pa, prop, sizeof(gpu.gpucc_pa));
++	}
++	if (SecureDTGetProperty(node, "reg", &prop, &plen) == kSuccess && prop && plen >= 32) {
++		const uint64_t *r = (const uint64_t *)prop;
++		if (r[1] >= 0x10000 && r[3] >= 0x10000) {
++			gpu.gpu_pa = r[0] + 0x01000000ULL;
++			gpu.gpu_size = r[1];
++			gpu.gmu_pa = r[2] + 0x01000000ULL;
++			gpu.gmu_size = r[3];
++		}
++	}
++}
++
++int
++surya_gpu_bo_alloc(uint64_t size, uint32_t flags, uint32_t *out_handle)
++{
++	if (!out_handle || size == 0) {
++		return EINVAL;
++	}
++	if (!gpu.active_mode) {
++		return ENODEV;
++	}
++	for (unsigned i = 0; i < SURYA_GPU_MAX_BOS; i++) {
++		if (!gpu.bos[i].in_use) {
++			gpu.bos[i].handle = ++gpu.next_bo_handle;
++			gpu.bos[i].size = (size + 0xfffULL) & ~0xfffULL;
++			gpu.bos[i].gpu_iova = 0;
++			gpu.bos[i].flags = flags;
++			gpu.bos[i].in_use = true;
++			*out_handle = gpu.bos[i].handle;
++			return 0;
++		}
++	}
++	return ENOMEM;
++}
++
++int
++surya_gpu_bo_free(uint32_t handle)
++{
++	if (handle == 0) {
++		return EINVAL;
++	}
++	for (unsigned i = 0; i < SURYA_GPU_MAX_BOS; i++) {
++		if (gpu.bos[i].in_use && gpu.bos[i].handle == handle) {
++			memset(&gpu.bos[i], 0, sizeof(gpu.bos[i]));
++			return 0;
++		}
++	}
++	return ENOENT;
++}
++
++int
++surya_gpu_submit(struct surya_gpu_submit_req *req)
++{
++	if (!req || req->cmd_dwords == 0 || req->cmd_dwords > SURYA_GPU_RING_DWORDS) {
++		return EINVAL;
++	}
++	if (!gpu.active_mode || !gpu.chip_verified) {
++		return ENOTSUP;
++	}
++	req->out_fence = ++gpu.last_fence;
++	return 0;
++}
++
++void
++surya_adreno_init(void)
++{
++	int active = 0;
++	int probe_mmio = 0;
++
++	if (gpu.started) {
++		return;
++	}
++	gpu.started = true;
++	gpu_load_dt();
++
++	(void)PE_parse_boot_argn("suryagpu_active", &active, sizeof(active));
++	(void)PE_parse_boot_argn("suryagpu_probe", &probe_mmio, sizeof(probe_mmio));
++	gpu.active_mode = (active != 0);
++
++	printf("SURYA GPU: Adreno 618 (chip_id=%#x gmem=%uKiB hbb=%u ubwc=%u gpu=%#llx gmu=%#llx smmu=%#llx gpucc=%#llx)\n",
++	    gpu.chip_id, A618_GMEM_SIZE / 1024u, gpu.highest_bank_bit, gpu.ubwc_mode,
++	    (unsigned long long)gpu.gpu_pa, (unsigned long long)gpu.gmu_pa,
++	    (unsigned long long)gpu.smmu_pa, (unsigned long long)gpu.gpucc_pa);
++	printf("SURYA GPU: fw=a630_sqe.fw/a618_gmu.bin/a615_zap.mdt max=%uMHz gmu=%uMHz quirks=hfi-use-reg,secvid-set-once\n",
++	    A618_MAX_CLK_HZ / 1000000u, A618_GMU_CLK_HZ / 1000000u);
++
++	if (!probe_mmio) {
++		printf("SURYA GPU: MMIO read deferred (pass suryagpu_probe=1 only after gpu_cx_gdsc/gpu_gx_gdsc are powered)\n");
++		return;
++	}
++	vm_offset_t gpucc_va = ml_io_map((vm_offset_t)gpu.gpucc_pa, 0x2000);
++	if (gpucc_va) {
++		uint32_t cx = gpu_rd32(gpucc_va, (uint32_t)(A618_CX_GDSC_PA_DEFAULT - A618_GPUCC_PA_DEFAULT));
++		uint32_t gx = gpu_rd32(gpucc_va, (uint32_t)(A618_GX_GDSC_PA_DEFAULT - A618_GPUCC_PA_DEFAULT));
++		printf("SURYA GPU: GDSC cx=%#x (on=%d) gx=%#x (on=%d)\n",
++		    cx, !!(cx & GDSC_PWR_ON), gx, !!(gx & GDSC_PWR_ON));
++		if (!(cx & GDSC_PWR_ON) || !(gx & GDSC_PWR_ON)) {
++			printf("SURYA GPU: CX/GX domain off; refusing unclocked GPU MMIO read\n");
++			return;
++		}
++	}
++	gpu.gpu_va = ml_io_map((vm_offset_t)gpu.gpu_pa, (vm_size_t)gpu.gpu_size);
++	gpu.gmu_va = ml_io_map((vm_offset_t)gpu.gmu_pa, (vm_size_t)gpu.gmu_size);
++	if (!gpu.gpu_va || !gpu.gmu_va) {
++		printf("SURYA GPU: MMIO map failed\n");
++		return;
++	}
++	gpu.hw_version = gpu_rd32(gpu.gpu_va, REG_A6XX_RBBM_HW_VERSION);
++	uint32_t status = gpu_rd32(gpu.gpu_va, REG_A6XX_RBBM_STATUS);
++	uint32_t gmu_init = gpu_rd32(gpu.gmu_va, REG_A6XX_GMU_CM3_FW_INIT_RESULT);
++	printf("SURYA GPU: RBBM_HW_VERSION=%#x RBBM_STATUS=%#x GMU_FW_INIT=%#x\n",
++	    gpu.hw_version, status, gmu_init);
++	if (gpu.hw_version != 0 && gpu.hw_version != 0xffffffffu) {
++		gpu.chip_verified = true;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

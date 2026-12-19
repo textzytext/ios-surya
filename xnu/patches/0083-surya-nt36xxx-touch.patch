@@ -1,0 +1,322 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/surya_board.c			standard
++bsd/dev/surya_touch.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -21,6 +21,7 @@
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
++extern bool surya_is_board(void);
+ 
+ #define TOUCH_SE_PA      0x00a84000u
+ #define TOUCH_GCC_PA     0x00100000u
+@@ -643,6 +644,10 @@
+ 	if (st.started) {
+ 		return;
+ 	}
++	if (surya_is_board()) {
++		printf("SWEET TOUCH: skipping Goodix GT9896 driver on xiaomi,surya (uses Novatek NT36xxx SPI)\n");
++		return;
++	}
+ 	st.started = true;
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
+--- /dev/null
++++ b/bsd/dev/surya_touch.c
+@@ -0,0 +1,288 @@
++/*
++ * POCO X3 NFC (surya) Novatek NT36xxx / NT36672C SPI touchscreen bring-up.
++ *
++ * Live-DT verified values from handset (/soc/spi@0x880000/touchscreen):
++ * - Panel variant: dsi_nt36672c_huaxing_fhd_video_display (Huaxing)
++ * - Compatible:    novatek,NVT-ts-spi
++ * - GENI SPI SE0:  0x00880000 (size 0x4000), IRQ SPI 0x259, wrapper 0x008c0000
++ * - SPI max freq:  8 MHz (0x7a1200)
++ * - Reset GPIO:    TLMM 8 (active high)
++ * - IRQ GPIO:      TLMM 9 (edge rising / wake)
++ * - swrst-n8-addr: 0x3f0fe
++ * - rd-fast-addr:  0x3f310
++ * - Power rails:   pm6150_l18 (vddio 1.7-1.9V), lcdb_ldo, lcdb_ncp
++ *
++ * Note: Feeds decoded contacts into SweetHIDTouch via sweet_hid_touch().
++ * Active SPI FIFO probing/transfers are gated behind boot-arg suryatouch_hw=1
++ * until GENI SE0 SPI clock/firmware and panel rails are validated on device.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++int surya_nt36xxx_parse_report(const uint8_t *buf, size_t len);
++int surya_nt36xxx_spi_set_page_frame(uint32_t addr, uint8_t out[4]);
++void surya_touch_init(void);
++
++/* Live-DT confirmed defaults (overridable via /arm-io/touch) */
++#define SURYA_TOUCH_SPI_PA_DEFAULT      0x00880000ULL
++#define SURYA_TOUCH_SPI_SIZE_DEFAULT    0x4000ULL
++#define SURYA_TOUCH_RESET_GPIO_DEFAULT  8u
++#define SURYA_TOUCH_IRQ_GPIO_DEFAULT    9u
++#define SURYA_TOUCH_SWRST_N8_DEFAULT    0x3f0feu
++#define SURYA_TOUCH_RD_FAST_DEFAULT     0x3f310u
++#define SURYA_TOUCH_SPI_MAX_HZ_DEFAULT  8000000u
++
++#define NT36XXX_MAX_POINTS     10u
++#define NT36XXX_POINT_BYTES    6u
++#define NT36XXX_REPORT_LEN     65u
++#define NT36XXX_EVENT_BUF_ADDR 0x21c00u
++#define NT36XXX_SPI_READ_BIT   0x00u
++#define NT36XXX_SPI_WRITE_BIT  0x80u
++
++#define SURYA_FB_W             1080
++#define SURYA_FB_H             2400
++
++/* Qualcomm QUPv3 GENI SPI register offsets */
++#define GENI_STATUS            0x040u
++#define GENI_SER_M_CLK_CFG     0x048u
++#define GENI_FW_REV            0x068u
++#define GENI_PROTO_SPI         1u
++#define GENI_M_CMD0            0x600u
++#define GENI_M_IRQ_STATUS      0x610u
++#define GENI_M_IRQ_EN          0x614u
++#define GENI_M_IRQ_CLEAR       0x618u
++#define GENI_TX_FIFO           0x700u
++#define GENI_RX_FIFO           0x780u
++#define GENI_TX_FIFO_STATUS    0x800u
++#define GENI_RX_FIFO_STATUS    0x804u
++#define GENI_CMD_DONE          (1u << 0)
++
++enum surya_panel_variant {
++	SURYA_PANEL_UNKNOWN = 0,
++	SURYA_PANEL_HUAXING = 1,
++	SURYA_PANEL_TIANMA  = 2,
++};
++
++static struct {
++	bool started;
++	bool hw_enabled;
++	bool hw_ready;
++	enum surya_panel_variant panel;
++	uint64_t spi_pa;
++	uint64_t spi_size;
++	vm_offset_t spi_va;
++	uint32_t spi_max_hz;
++	uint32_t irq_gpio;
++	uint32_t reset_gpio;
++	uint32_t swrst_n8_addr;
++	uint32_t spi_rd_fast_addr;
++	uint32_t active_mask;
++	int x[NT36XXX_MAX_POINTS];
++	int y[NT36XXX_MAX_POINTS];
++} nt;
++
++static uint32_t
++nt_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++nt_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/*
++ * Decode one standard NT36xxx 65-byte point report (matches Linux nt36xxx.c
++ * frame layout) and forward state transitions into SweetHIDTouch.
++ */
++int
++surya_nt36xxx_parse_report(const uint8_t *buf, size_t len)
++{
++	if (!buf || len < NT36XXX_REPORT_LEN) {
++		return EINVAL;
++	}
++	uint32_t new_mask = 0;
++	int nx[NT36XXX_MAX_POINTS] = {0};
++	int ny[NT36XXX_MAX_POINTS] = {0};
++
++	for (unsigned i = 0; i < NT36XXX_MAX_POINTS; i++) {
++		unsigned pos = 1u + i * NT36XXX_POINT_BYTES;
++		uint8_t header = buf[pos];
++		uint8_t id = header >> 3;
++		uint8_t status = header & 0x07u;
++		if (id == 0 || id > NT36XXX_MAX_POINTS) {
++			continue;
++		}
++		if (status != 0x01u && status != 0x02u) {
++			continue;
++		}
++		unsigned slot = id - 1u;
++		int px = (int)(((uint32_t)buf[pos + 1] << 4) | ((buf[pos + 3] >> 4) & 0x0fu));
++		int py = (int)(((uint32_t)buf[pos + 2] << 4) | (buf[pos + 3] & 0x0fu));
++		if (px < 0 || px >= SURYA_FB_W || py < 0 || py >= SURYA_FB_H) {
++			continue;
++		}
++		new_mask |= (1u << slot);
++		nx[slot] = px;
++		ny[slot] = py;
++	}
++
++	for (unsigned s = 0; s < NT36XXX_MAX_POINTS; s++) {
++		bool was = (nt.active_mask & (1u << s)) != 0;
++		bool now = (new_mask & (1u << s)) != 0;
++		if (now) {
++			nt.x[s] = nx[s];
++			nt.y[s] = ny[s];
++			sweet_hid_touch((int)s, 1, nx[s], ny[s]);
++		} else if (was) {
++			sweet_hid_touch((int)s, 0, nt.x[s], nt.y[s]);
++		}
++	}
++	nt.active_mask = new_mask;
++	return 0;
++}
++
++/* Build a 3-byte NT36xxx SPI address header (MSB-first, read/write bit in byte 0). */
++int
++surya_nt36xxx_spi_set_page_frame(uint32_t addr, uint8_t out[4])
++{
++	if (!out) {
++		return EINVAL;
++	}
++	uint32_t page = addr & ~0x7fu;
++	out[0] = 0xffu | NT36XXX_SPI_WRITE_BIT;
++	out[1] = (uint8_t)((page >> 15) & 0xffu);
++	out[2] = (uint8_t)((page >> 7) & 0xffu);
++	out[3] = 0x00u;
++	return 0;
++}
++
++static void
++surya_touch_load_dt(void)
++{
++	DTEntry node = NULL;
++	void const *prop = NULL;
++	unsigned int plen = 0;
++
++	nt.panel = SURYA_PANEL_HUAXING;
++	nt.spi_pa = SURYA_TOUCH_SPI_PA_DEFAULT;
++	nt.spi_size = SURYA_TOUCH_SPI_SIZE_DEFAULT;
++	nt.spi_max_hz = SURYA_TOUCH_SPI_MAX_HZ_DEFAULT;
++	nt.reset_gpio = SURYA_TOUCH_RESET_GPIO_DEFAULT;
++	nt.irq_gpio = SURYA_TOUCH_IRQ_GPIO_DEFAULT;
++	nt.swrst_n8_addr = SURYA_TOUCH_SWRST_N8_DEFAULT;
++	nt.spi_rd_fast_addr = SURYA_TOUCH_RD_FAST_DEFAULT;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/touch", &node) != kSuccess || !node) {
++		return;
++	}
++	if (SecureDTGetProperty(node, "panel-variant", &prop, &plen) == kSuccess && prop && plen) {
++		const char *s = (const char *)prop;
++		if (strnstr(s, "huaxing", plen)) {
++			nt.panel = SURYA_PANEL_HUAXING;
++		} else if (strnstr(s, "tianma", plen)) {
++			nt.panel = SURYA_PANEL_TIANMA;
++		}
++	}
++	if (SecureDTGetProperty(node, "spi-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&nt.spi_pa, prop, sizeof(nt.spi_pa));
++	}
++	if (SecureDTGetProperty(node, "spi-size", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&nt.spi_size, prop, sizeof(nt.spi_size));
++	}
++	if (SecureDTGetProperty(node, "spi-max-freq", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&nt.spi_max_hz, prop, sizeof(nt.spi_max_hz));
++	}
++	if (SecureDTGetProperty(node, "irq-gpio", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&nt.irq_gpio, prop, sizeof(nt.irq_gpio));
++	}
++	if (SecureDTGetProperty(node, "reset-gpio", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&nt.reset_gpio, prop, sizeof(nt.reset_gpio));
++	}
++	if (SecureDTGetProperty(node, "swrst-n8-addr", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&nt.swrst_n8_addr, prop, sizeof(nt.swrst_n8_addr));
++	}
++	if (SecureDTGetProperty(node, "spi-rd-fast-addr", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&nt.spi_rd_fast_addr, prop, sizeof(nt.spi_rd_fast_addr));
++	}
++}
++
++static int touch_poll_chan;
++
++static void
++surya_touch_thread(void *arg, wait_result_t res)
++{
++	(void)arg;
++	(void)res;
++	(void)nt_wr32;
++	for (;;) {
++		uint64_t deadline;
++		clock_interval_to_deadline(5000, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&touch_poll_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++		/*
++		 * Live polling loop will issue NT36xxx SPI firmware download
++		 * (Huaxing novatek_ts_huaxing_fw.bin) and 65-byte event reads
++		 * once QUPv3 SE0 clock enablement and pm6150_l18 power are wired.
++		 */
++	}
++}
++
++void
++surya_touch_init(void)
++{
++	int hw_probe = 0;
++	if (nt.started) {
++		return;
++	}
++	nt.started = true;
++	surya_touch_load_dt();
++	(void)PE_parse_boot_argn("suryatouch_hw", &hw_probe, sizeof(hw_probe));
++	nt.hw_enabled = (hw_probe != 0);
++
++	const char *pstr = nt.panel == SURYA_PANEL_HUAXING ? "huaxing" :
++	                   nt.panel == SURYA_PANEL_TIANMA  ? "tianma"  : "undetected";
++	printf("SURYA TOUCH: NT36xxx SPI (panel=%s spi=%#llx+%#llx max=%uHz rst=%u irq=%u swrst=%#x rdfast=%#x)\n",
++	    pstr, (unsigned long long)nt.spi_pa, (unsigned long long)nt.spi_size,
++	    nt.spi_max_hz, nt.reset_gpio, nt.irq_gpio,
++	    nt.swrst_n8_addr, nt.spi_rd_fast_addr);
++
++	if (!nt.hw_enabled) {
++		printf("SURYA TOUCH: GENI SE0 MMIO probe deferred (pass suryatouch_hw=1 after SE0 clocks/pm6150_l18 are enabled)\n");
++		return;
++	}
++	nt.spi_va = ml_io_map((vm_offset_t)nt.spi_pa, (vm_size_t)nt.spi_size);
++	if (!nt.spi_va) {
++		printf("SURYA TOUCH: ml_io_map failed for spi_pa=%#llx\n",
++		    (unsigned long long)nt.spi_pa);
++		return;
++	}
++	uint32_t fw = nt_rd32(nt.spi_va, GENI_FW_REV);
++	uint32_t proto = (fw >> 8) & 0xffu;
++	printf("SURYA TOUCH: GENI SE0 FW_REV=%#x proto=%u (expect SPI=%u)\n",
++	    fw, proto, GENI_PROTO_SPI);
++	if (proto == GENI_PROTO_SPI) {
++		nt.hw_ready = true;
++		thread_t th = THREAD_NULL;
++		if (kernel_thread_start(surya_touch_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

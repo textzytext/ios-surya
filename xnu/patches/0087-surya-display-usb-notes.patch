@@ -1,0 +1,17 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1,7 +1,11 @@
+ /*
+- * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
+- * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
+- * itself) as the main display, driven by CoreAnimation's CPU renderer.
++ * Built-in IOMobileFramebuffer for SWEET / SURYA: the ABL's continuous-splash
++ * framebuffer (1080x2400 a8r8g8b8 in RAM at 0x9c000000, the panel scans it
++ * out by itself) as the main display, driven by CoreAnimation's CPU renderer.
++ *
++ * Surya (POCO X3 NFC, xiaomi,surya) uses Huaxing/Tianma NT36672C LCD panels
++ * matching /arm-io/disp0 compatible "sweet,display" (alongside "surya,display")
++ * and keeps this ABL simplefb path until native DSI/DPU sequencing is ready.
+  *
+  * IOMobileFramebuffer.framework (iOS 16.7) counts /arm-io children with
+  * device_type "display-subsystem", waits for that many services matching

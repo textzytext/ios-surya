@@ -1,0 +1,255 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@
+ bsd/dev/surya_board.c			standard
+ bsd/dev/surya_touch.c			standard
+ bsd/dev/surya_adreno.c			standard
++bsd/dev/surya_wcn3990.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- /dev/null
++++ b/bsd/dev/surya_wcn3990.c
+@@ -0,0 +1,242 @@
++/*
++ * POCO X3 NFC (surya / SM7150-AC) WCN3990 Wi-Fi (SNOC) & Bluetooth (UART HCI).
++ *
++ * Live-DT verified values from handset:
++ * - Wi-Fi (/soc/qcom,icnss@18800000):
++ *     membase        = 0x18800000 (size 0x800000)
++ *     smmu_iova_base = 0xa0000000 (size 0x10000000)
++ *     smmu_iova_ipa  = 0xb0000000 (size 0x10000)
++ *     wlan_msa_region= 0x97500000 (size 0x180000)
++ *     12 CE IRQs:    GIC SPI 0x19e..0x1a9 (414..425)
++ *     SMMU stream:   0x240 (s1-bypass)
++ *     Rails:         pm6150l_l1 (1.8V XO), pm6150l_l2 (1.3V RFA), pm6150l_l10 (3.3V CH0)
++ *     Board data:    xiaomi_surya / qmi-chip-id=30214 / qmi-board-id=0xff -> bdf_j20g.bin
++ *                    (DO NOT interchange with Karna's bdf_j20i.bin)
++ * - Bluetooth (/soc/qcom,qup_uart@0x88c000 + /soc/bt_wcn3990):
++ *     QUPv3 SE3 HS-UART: 0x0088c000 (size 0x4000)
++ *     IRQ: SPI 0x25c + TLMM GPIO 41 (0x29), wakeup-byte=0xfd
++ *     Rails: pm6150_l10 (IO), pm6150l_l2 (core), pm6150l_l10 (PA), pm6150l_l1 (XTAL)
++ *     FW: crbtfw21.tlv / crnv21.bin
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int wcn3990_h4_frame_build(uint8_t pkt_type, const uint8_t *payload, size_t len, uint8_t *out, size_t out_cap);
++void surya_wcn3990_wifi_init(void);
++void surya_wcn3990_bt_init(void);
++
++/* Live-DT verified WCN3990 SNOC Wi-Fi defaults */
++#define WCN3990_SNOC_PA_DEFAULT      0x18800000ULL
++#define WCN3990_SNOC_SIZE_DEFAULT    0x800000ULL
++#define WCN3990_IOVA_BASE_DEFAULT    0xa0000000ULL
++#define WCN3990_IOVA_IPA_DEFAULT     0xb0000000ULL
++#define WCN3990_MSA_BASE_DEFAULT     0x97500000ULL
++#define WCN3990_MSA_SIZE_DEFAULT     0x180000ULL
++#define WCN3990_QMI_CHIP_ID          30214u
++#define WCN3990_QMI_BOARD_ID         0xffu
++#define WCN3990_CE_COUNT             12u
++#define WCN3990_CE_IRQ_SPI_BASE      0x19eu
++
++/* Live-DT verified WCN3990 Bluetooth UART defaults (QUPv3 SE3) */
++#define WCN3990_BT_UART_PA_DEFAULT   0x0088c000ULL
++#define WCN3990_BT_UART_SIZE_DEFAULT 0x4000ULL
++#define WCN3990_BT_WAKEUP_GPIO       41u
++#define WCN3990_BT_WAKEUP_BYTE       0xfdu
++
++/* ath10k Copy Engine (CE) register offsets (per-CE stride 0x400) */
++#define CE_SR_BA_ADDRESS          0x0000u
++#define CE_SR_SIZE_ADDRESS        0x0004u
++#define CE_DR_BA_ADDRESS          0x0008u
++#define CE_DR_SIZE_ADDRESS        0x000cu
++#define CE_HOST_IE_ADDRESS        0x002cu
++#define CE_HOST_IS_ADDRESS        0x0030u
++#define CE_SR_WR_INDEX_ADDRESS    0x003cu
++#define CE_DR_WR_INDEX_ADDRESS    0x0040u
++#define CE_SR_RD_INDEX_ADDRESS    0x0044u
++#define CE_DR_RD_INDEX_ADDRESS    0x0048u
++
++/* H4 Bluetooth HCI UART packet types */
++#define HCI_H4_CMD                0x01u
++#define HCI_H4_ACL                0x02u
++#define HCI_H4_SCO                0x03u
++#define HCI_H4_EVT                0x04u
++#define HCI_OP_QCA_EDL_VERSION    0xfc00u
++
++struct wcn3990_ce_ring_state {
++	uint64_t dma_pa;
++	uint32_t entries;
++	uint32_t write_idx;
++	uint32_t read_idx;
++};
++
++static struct {
++	bool wifi_started;
++	bool bt_started;
++	bool wifi_hw_probed;
++	uint64_t snoc_pa, snoc_size;
++	uint64_t iova_base, iova_ipa;
++	uint64_t msa_base, msa_size;
++	uint64_t bt_uart_pa, bt_uart_size;
++	uint32_t bt_wakeup_gpio, bt_wakeup_byte;
++	uint32_t qmi_chip_id, qmi_board_id;
++	char variant[32];
++	char bdf_name[32];
++	struct wcn3990_ce_ring_state ce_src[WCN3990_CE_COUNT];
++	struct wcn3990_ce_ring_state ce_dst[WCN3990_CE_COUNT];
++} wcn;
++
++static const char *
++wcn3990_select_bdf(const char *variant, uint32_t chip_id, uint32_t board_id)
++{
++	if (chip_id == WCN3990_QMI_CHIP_ID && board_id == WCN3990_QMI_BOARD_ID) {
++		if (variant && strcmp(variant, "xiaomi_surya") == 0) {
++			return "bdf_j20g.bin";
++		}
++	}
++	return NULL;
++}
++
++static void
++wcn3990_load_wifi_dt(void)
++{
++	DTEntry node = NULL;
++	void const *prop = NULL;
++	unsigned int plen = 0;
++
++	wcn.snoc_pa = WCN3990_SNOC_PA_DEFAULT;
++	wcn.snoc_size = WCN3990_SNOC_SIZE_DEFAULT;
++	wcn.iova_base = WCN3990_IOVA_BASE_DEFAULT;
++	wcn.iova_ipa = WCN3990_IOVA_IPA_DEFAULT;
++	wcn.msa_base = WCN3990_MSA_BASE_DEFAULT;
++	wcn.msa_size = WCN3990_MSA_SIZE_DEFAULT;
++	wcn.qmi_chip_id = WCN3990_QMI_CHIP_ID;
++	wcn.qmi_board_id = WCN3990_QMI_BOARD_ID;
++	strlcpy(wcn.variant, "xiaomi_surya", sizeof(wcn.variant));
++	strlcpy(wcn.bdf_name, "bdf_j20g.bin", sizeof(wcn.bdf_name));
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/wifi", &node) != kSuccess || !node) {
++		return;
++	}
++	if (SecureDTGetProperty(node, "qmi-chip-id", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&wcn.qmi_chip_id, prop, sizeof(wcn.qmi_chip_id));
++	}
++	if (SecureDTGetProperty(node, "qmi-board-id", &prop, &plen) == kSuccess && prop && plen >= 4) {
++		memcpy(&wcn.qmi_board_id, prop, sizeof(wcn.qmi_board_id));
++	}
++	if (SecureDTGetProperty(node, "smmu-iova-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&wcn.iova_base, prop, sizeof(wcn.iova_base));
++	}
++	if (SecureDTGetProperty(node, "smmu-iova-ipa", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&wcn.iova_ipa, prop, sizeof(wcn.iova_ipa));
++	}
++	if (SecureDTGetProperty(node, "wlan-msa-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++		memcpy(&wcn.msa_base, prop, sizeof(wcn.msa_base));
++	}
++	if (SecureDTGetProperty(node, "board-variant", &prop, &plen) == kSuccess && prop && plen) {
++		size_t n = plen < sizeof(wcn.variant) ? plen : sizeof(wcn.variant) - 1;
++		memcpy(wcn.variant, prop, n);
++		wcn.variant[n] = '\0';
++	}
++	const char *bdf = wcn3990_select_bdf(wcn.variant, wcn.qmi_chip_id, wcn.qmi_board_id);
++	if (bdf) {
++		strlcpy(wcn.bdf_name, bdf, sizeof(wcn.bdf_name));
++	} else {
++		wcn.bdf_name[0] = '\0';
++	}
++}
++
++int
++wcn3990_h4_frame_build(uint8_t pkt_type, const uint8_t *payload, size_t len,
++    uint8_t *out, size_t out_cap)
++{
++	if (!payload || !out || out_cap < len + 1) {
++		return EINVAL;
++	}
++	if (pkt_type != HCI_H4_CMD && pkt_type != HCI_H4_ACL &&
++	    pkt_type != HCI_H4_SCO && pkt_type != HCI_H4_EVT) {
++		return EINVAL;
++	}
++	out[0] = pkt_type;
++	if (len) {
++		memcpy(out + 1, payload, len);
++	}
++	return 0;
++}
++
++void
++surya_wcn3990_wifi_init(void)
++{
++	int probe_mmio = 0;
++
++	if (wcn.wifi_started) {
++		return;
++	}
++	wcn.wifi_started = true;
++	wcn3990_load_wifi_dt();
++
++	printf("SURYA WIFI: WCN3990 SNOC (variant=%s chip=%u board=%#x bdf=%s snoc=%#llx iova=%#llx msa=%#llx ce_irq=%#x..%#x)\n",
++	    wcn.variant, wcn.qmi_chip_id, wcn.qmi_board_id,
++	    wcn.bdf_name[0] ? wcn.bdf_name : "UNMATCHED",
++	    (unsigned long long)wcn.snoc_pa, (unsigned long long)wcn.iova_base,
++	    (unsigned long long)wcn.msa_base, WCN3990_CE_IRQ_SPI_BASE,
++	    WCN3990_CE_IRQ_SPI_BASE + WCN3990_CE_COUNT - 1u);
++	if (!wcn.bdf_name[0]) {
++		printf("SURYA WIFI: refusing mismatched board-data selector (expected xiaomi_surya/30214/0xff)\n");
++		return;
++	}
++
++	(void)PE_parse_boot_argn("suryawifi_probe", &probe_mmio, sizeof(probe_mmio));
++	if (!probe_mmio) {
++		printf("SURYA WIFI: SNOC MMIO/QMI deferred until RPMh rail votes + firmware-5.bin/bdf_j20g.bin are wired\n");
++		return;
++	}
++	vm_offset_t va = ml_io_map((vm_offset_t)wcn.snoc_pa, 0x10000);
++	if (!va) {
++		printf("SURYA WIFI: SNOC ml_io_map failed for %#llx\n",
++		    (unsigned long long)wcn.snoc_pa);
++		return;
++	}
++	wcn.wifi_hw_probed = true;
++	printf("SURYA WIFI: SNOC mapped at %p (%u Copy Engines; QMI/HTC/WMI/Apple80211 pending)\n",
++	    (void *)va, WCN3990_CE_COUNT);
++}
++
++void
++surya_wcn3990_bt_init(void)
++{
++	DTEntry node = NULL;
++	void const *prop = NULL;
++	unsigned int plen = 0;
++
++	if (wcn.bt_started) {
++		return;
++	}
++	wcn.bt_started = true;
++	wcn.bt_uart_pa = WCN3990_BT_UART_PA_DEFAULT;
++	wcn.bt_uart_size = WCN3990_BT_UART_SIZE_DEFAULT;
++	wcn.bt_wakeup_gpio = WCN3990_BT_WAKEUP_GPIO;
++	wcn.bt_wakeup_byte = WCN3990_BT_WAKEUP_BYTE;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/bluetooth", &node) == kSuccess && node) {
++		if (SecureDTGetProperty(node, "uart-base", &prop, &plen) == kSuccess && prop && plen >= 8) {
++			memcpy(&wcn.bt_uart_pa, prop, sizeof(wcn.bt_uart_pa));
++		}
++		if (SecureDTGetProperty(node, "wakeup-gpio", &prop, &plen) == kSuccess && prop && plen >= 4) {
++			memcpy(&wcn.bt_wakeup_gpio, prop, sizeof(wcn.bt_wakeup_gpio));
++		}
++		if (SecureDTGetProperty(node, "wakeup-byte", &prop, &plen) == kSuccess && prop && plen >= 4) {
++			memcpy(&wcn.bt_wakeup_byte, prop, sizeof(wcn.bt_wakeup_byte));
++		}
++	}
++	printf("SURYA BT: WCN3990 SE3 HS-UART (uart=%#llx+%#llx wake_gpio=%u wake_byte=%#x fw=crbtfw21.tlv nvm=crnv21.bin)\n",
++	    (unsigned long long)wcn.bt_uart_pa, (unsigned long long)wcn.bt_uart_size,
++	    wcn.bt_wakeup_gpio, wcn.bt_wakeup_byte);
++	printf("SURYA BT: awaiting SE3 clocks, pm6150_l10/pm6150l_l1/l2/l10 votes, and BlueTool/SkyBlue HCI transport\n");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

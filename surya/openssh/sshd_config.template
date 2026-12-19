@@ -1,0 +1,28 @@
+# OpenSSH bring-up template for the Surya iOS root image.
+# This template is NOT enabled by the current build. Replace ListenAddress
+# only after the USB/WLAN interface and its static address are verified.
+Port 22
+AddressFamily inet
+ListenAddress 192.168.7.2
+HostKey /private/etc/ssh/ssh_host_ed25519_key
+PidFile /var/run/sshd.pid
+
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers root
+
+X11Forwarding no
+AllowTcpForwarding no
+AllowAgentForwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+UseDNS no
+LogLevel VERBOSE
+Subsystem sftp /usr/libexec/sftp-server
