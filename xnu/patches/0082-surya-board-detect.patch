@@ -28,15 +28,22 @@
  
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -38,7 +38,7 @@
+@@ -38,9 +38,15 @@
      "   {"
      "     'IOClass'         = SweetPlatformExpert;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
--    "     'IONameMatch'     = 'xiaomi,sweet';"
-+    "     'IONameMatch'     = ('xiaomi,sweet', 'xiaomi,surya');"
+     "     'IONameMatch'     = 'xiaomi,sweet';"
      "     'IOProbeScore'    = 10000:32;"
      "   },"
- #endif
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'xiaomi,surya';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
+     "   {"
+     "     'IOClass'         = SweetCPU;"
+     "     'IOProviderClass' = IOPlatformDevice;"
 --- /dev/null
 +++ b/bsd/dev/surya_board.c
 @@ -0,0 +1,116 @@
